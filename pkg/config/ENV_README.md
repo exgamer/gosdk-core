@@ -86,6 +86,15 @@ app := app.NewApp().SetEnvFiles(
 (`REDIS_DB=abc`) — ошибка `InitConfig` с именем переменной. `time.Duration`, срезы и вложенные
 структуры из OS ENV не разбираются — задавайте их в `.env` или храните числом.
 
+Секреты (пароль, токен, ключ) — полем типа `config.Secret`: заполняется как строка, а при печати (`fmt`,
+`%+v` конфига, `json.Marshal`, `slog`) выводится `***`. Настоящее значение — `cfg.Password.Value()`.
+
+```go
+type Config struct {
+    DbPassword config.Secret `mapstructure:"DB_PASSWORD" json:"db_password"`
+}
+```
+
 ---
 
 ## Работа с Vault
