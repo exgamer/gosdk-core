@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -14,101 +15,208 @@ import (
 
 var (
 	durationType         = reflect.TypeFor[time.Duration]()
-	jsonUnmarshalerType  = reflect.TypeFor[json.Unmarshaler]()
-	textUnmarshalerType  = reflect.TypeFor[encoding.TextUnmarshaler]()
 	errUnsupportedFloats = errors.New("NaN and Inf are not supported")
 )
 
-// envValue Приводит значение переменной окружения key к типу поля, в которое json положит этот ключ.
-// Приводятся int*, uint*, float*, bool и указатели на них, правила разбора — как у viper для .env;
-// остальные поля получают строку, как раньше.
-func envValue(configType reflect.Type, key, value string) (any, error) {
-	fieldType, ok := scalarFieldType(configType, strings.ToLower(key))
-	if !ok {
-		return value, nil
+// applyOSEnv Заполняет поля структуры v значениями из окружения процесса.
+// Ключ — имя из тега mapstructure (как у viper для .env); поля встроенных структур с опцией ",squash"
+// обходятся рекурсивно. Неверное значение — ошибка с именем переменной, остальные поля при этом заполняются.
+func applyOSEnv(v reflect.Value) []error {
+	var errs []error
+
+	t := v.Type()
+
+	for i := range t.NumField() {
+		field := t.Field(i)
+
+		name, opts, _ := strings.Cut(field.Tag.Get("mapstructure"), ",")
+		if name == "-" {
+			continue
+		}
+
+		// встроенная структура неэкспортируемого типа: её экспортируемые поля заполняются, как у viper
+		if !field.IsExported() && !field.Anonymous {
+			continue
+		}
+
+		fv := v.Field(i)
+
+		if hasOption(opts, "squash") {
+			errs = append(errs, applySquashed(fv)...)
+
+			continue
+		}
+
+		if name == "" || !field.IsExported() {
+			continue
+		}
+
+		value, exists := os.LookupEnv(name)
+		if !exists {
+			continue
+		}
+
+		if err := setFromEnv(fv, value); err != nil {
+			errs = append(errs, fmt.Errorf("config: env %s: invalid %s value: %w", name, fieldKind(fv.Type()), err))
+		}
 	}
 
-	typed, err := parseScalar(fieldType, value)
+	return errs
+}
+
+// applySquashed Встроенная структура (",squash"): значением или указателем; nil-указатель создаётся.
+func applySquashed(fv reflect.Value) []error {
+	switch {
+	case fv.Kind() == reflect.Struct:
+		return applyOSEnv(fv)
+	case fv.Kind() == reflect.Pointer && fv.Type().Elem().Kind() == reflect.Struct:
+		if fv.IsNil() {
+			if !fv.CanSet() {
+				return nil
+			}
+
+			fv.Set(reflect.New(fv.Type().Elem()))
+		}
+
+		return applyOSEnv(fv.Elem())
+	default:
+		return nil
+	}
+}
+
+func fieldKind(t reflect.Type) reflect.Kind {
+	if t.Kind() == reflect.Pointer {
+		return t.Elem().Kind()
+	}
+
+	return t.Kind()
+}
+
+// setFromEnv Приводит строку из окружения к типу поля по правилам viper для .env:
+// time.Duration — time.ParseDuration, срезы — через запятую, int*/uint*/float*/bool — strconv
+// (пустая строка — нулевое значение, целые — с префиксами 0x/0o/0b); тип со своим UnmarshalJSON
+// получает строку JSON, с UnmarshalText — строку как есть.
+func setFromEnv(fv reflect.Value, value string) error {
+	if fv.Kind() == reflect.Pointer {
+		target := reflect.New(fv.Type().Elem())
+		if err := setFromEnv(target.Elem(), value); err != nil {
+			return err
+		}
+
+		fv.Set(target)
+
+		return nil
+	}
+
+	if handled, err := unmarshalOwn(fv, value); handled {
+		return err
+	}
+
+	if fv.Type() == durationType {
+		return setDuration(fv, value)
+	}
+
+	switch fv.Kind() {
+	case reflect.String:
+		fv.SetString(value)
+
+		return nil
+	case reflect.Interface:
+		if fv.NumMethod() != 0 {
+			return fmt.Errorf("unsupported type %s", fv.Type())
+		}
+
+		fv.Set(reflect.ValueOf(value))
+
+		return nil
+	case reflect.Slice:
+		return setSlice(fv, value)
+	default:
+		return setScalar(fv, value)
+	}
+}
+
+// unmarshalOwn Тип со своим UnmarshalJSON (приоритет, как у encoding/json) или UnmarshalText.
+func unmarshalOwn(fv reflect.Value, value string) (bool, error) {
+	if !fv.CanAddr() {
+		return false, nil
+	}
+
+	switch u := fv.Addr().Interface().(type) {
+	case json.Unmarshaler:
+		data, err := json.Marshal(value)
+		if err != nil {
+			return true, err
+		}
+
+		return true, u.UnmarshalJSON(data)
+	case encoding.TextUnmarshaler:
+		return true, u.UnmarshalText([]byte(value))
+	default:
+		return false, nil
+	}
+}
+
+// setDuration Как StringToTimeDurationHookFunc у viper; пустая строка — 0.
+func setDuration(fv reflect.Value, value string) error {
+	if value == "" {
+		fv.SetInt(0)
+
+		return nil
+	}
+
+	d, err := time.ParseDuration(value)
 	if err != nil {
-		return nil, fmt.Errorf("config: env %s: invalid %s value: %w", key, fieldType.Kind(), err)
+		return err
 	}
 
-	return typed, nil
+	fv.SetInt(int64(d))
+
+	return nil
 }
 
-// scalarFieldType Тип поля для ключа jsonKey, если значение надо привести из строки.
-// Duration, типы со своим UnmarshalJSON/UnmarshalText и поля с опцией json ",string" не приводятся.
-func scalarFieldType(configType reflect.Type, jsonKey string) (reflect.Type, bool) {
-	field, quoted, ok := jsonField(configType, jsonKey)
-	if !ok || quoted {
-		return nil, false
+// setSlice Значения через запятую, как StringToSliceHookFunc(",") у viper; пустая строка — пустой срез.
+func setSlice(fv reflect.Value, value string) error {
+	parts := []string{}
+	if value != "" {
+		parts = strings.Split(value, ",")
 	}
 
-	fieldType := field.Type
-	if fieldType.Kind() == reflect.Pointer {
-		fieldType = fieldType.Elem()
+	out := reflect.MakeSlice(fv.Type(), len(parts), len(parts))
+	for i, part := range parts {
+		if err := setFromEnv(out.Index(i), part); err != nil {
+			return fmt.Errorf("element %d: %w", i, err)
+		}
 	}
 
-	if fieldType == durationType || hasOwnUnmarshaler(fieldType) {
-		return nil, false
-	}
+	fv.Set(out)
 
-	return fieldType, isScalarKind(fieldType.Kind())
+	return nil
 }
 
-// jsonField Поле верхнего уровня, в которое encoding/json декодирует ключ jsonKey:
-// точное совпадение имени, иначе первое без учёта регистра. quoted — у тега есть опция ",string".
-func jsonField(configType reflect.Type, jsonKey string) (field reflect.StructField, quoted bool, ok bool) {
-	var folded *reflect.StructField
-
-	foldedQuoted := false
-
-	for i := range configType.NumField() {
-		candidate := configType.Field(i)
-		if !candidate.IsExported() || candidate.Anonymous {
-			continue
-		}
-
-		name, opts, _ := strings.Cut(candidate.Tag.Get("json"), ",")
-		if name == "-" && opts == "" {
-			continue
-		}
-
-		if name == "" {
-			name = candidate.Name
-		}
-
-		if name == jsonKey {
-			return candidate, hasStringOption(opts), true
-		}
-
-		if folded == nil && strings.EqualFold(name, jsonKey) {
-			folded = &candidate
-			foldedQuoted = hasStringOption(opts)
-		}
+func setScalar(fv reflect.Value, value string) error {
+	if !isScalarKind(fv.Kind()) {
+		return fmt.Errorf("unsupported type %s", fv.Type())
 	}
 
-	if folded == nil {
-		return reflect.StructField{}, false, false
+	typed, err := parseScalar(fv.Type(), value)
+	if err != nil {
+		return err
 	}
 
-	return *folded, foldedQuoted, true
+	fv.Set(reflect.ValueOf(typed).Convert(fv.Type()))
+
+	return nil
 }
 
-func hasStringOption(opts string) bool {
+func hasOption(opts, want string) bool {
 	for opt := range strings.SplitSeq(opts, ",") {
-		if opt == "string" {
+		if strings.TrimSpace(opt) == want {
 			return true
 		}
 	}
 
 	return false
-}
-
-func hasOwnUnmarshaler(t reflect.Type) bool {
-	ptr := reflect.PointerTo(t)
-
-	return ptr.Implements(jsonUnmarshalerType) || ptr.Implements(textUnmarshalerType)
 }
 
 func isScalarKind(kind reflect.Kind) bool {
@@ -146,7 +254,7 @@ func parseScalar(t reflect.Type, value string) (any, error) {
 	}
 }
 
-// parseFloat NaN и Inf не передать через JSON, поэтому это ошибка значения.
+// parseFloat NaN и Inf в конфиге — ошибка значения.
 func parseFloat(value string, bitSize int) (any, error) {
 	f, err := strconv.ParseFloat(value, bitSize)
 	if err != nil {

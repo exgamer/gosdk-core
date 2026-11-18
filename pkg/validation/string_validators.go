@@ -20,8 +20,10 @@ func CheckValidPhone(phone string) bool {
 // "87755577041"         ->  77755577041,
 // "8(775)557-70-41"     ->  77755577041,
 // ""                    ->  The phone number does not match the format
+// "+77755577041 доб. 12" ->  The phone number does not match the format (лишние цифры — ошибка)
 func NormalizePhoneNumber(phone string) (string, error) {
-	re := regexp.MustCompile(`\D*(?:\+?7|8)?\D*(\d{1,3})\D*(\d{3})\D*(\d{3})\D*(\d{2})\D*(\d{2})`)
+	// вся строка — номер: между цифрами только разделители (пробел, скобки, дефис, точка, +), без букв и лишних цифр
+	re := regexp.MustCompile(`^[^\d\pL]*(?:\+?7|8)?[^\d\pL]*(\d{1,3})[^\d\pL]*(\d{3})[^\d\pL]*(\d{3})[^\d\pL]*(\d{2})[^\d\pL]*(\d{2})[^\d\pL]*$`)
 	match := re.FindStringSubmatch(phone)
 
 	if len(match) != 0 {

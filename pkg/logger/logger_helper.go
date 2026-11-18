@@ -97,7 +97,7 @@ func ParseLevel(name string) Level {
 		return LevelDebug
 	case "INFO":
 		return LevelInfo
-	case "WARN":
+	case "WARN", "WARNING":
 		return LevelWarn
 	case "ERROR":
 		return LevelError

@@ -32,6 +32,7 @@ logger.Trace(context, "trace message")
 
 ``` bash
 LOG_LEVEL=info
+# trace | debug | info | warn (или warning) | error | fatal; неизвестное — info
 ```
 
 ``` go

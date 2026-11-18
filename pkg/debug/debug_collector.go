@@ -2,7 +2,9 @@ package debug
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -46,7 +48,11 @@ func NewDebugCollector() *DebugCollector {
 	}
 }
 
+// DebugCollector Сбор отладочной информации запроса. Методы безопасны для вызова из нескольких горутин
+// (запросы к БД, кешу и внешним сервисам параллельно); json.Marshal коллектора — под той же блокировкой.
 type DebugCollector struct {
+	mu sync.Mutex
+
 	Meta      map[string]any       `json:"meta,omitempty"`
 	TotalTime string               `json:"total_time,omitempty"`
 	Steps     []string             `json:"steps,omitempty"`
@@ -66,6 +72,13 @@ type Category struct {
 
 // Cat возвращает категорию (создаёт при отсутствии)
 func (d *DebugCollector) Cat(name string) *Category {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.cat(name)
+}
+
+func (d *DebugCollector) cat(name string) *Category {
 	if d.Cats == nil {
 		d.Cats = map[string]*Category{}
 	}
@@ -79,12 +92,18 @@ func (d *DebugCollector) Cat(name string) *Category {
 
 // AddStep добавляет шаг (удобно для бизнес-логики)
 func (d *DebugCollector) AddStep(step string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
 	d.Steps = append(d.Steps, step)
 }
 
 // AddStatement добавляет statement в категорию и обновляет total по категории
 func (d *DebugCollector) AddStatement(cat string, duration time.Duration, stmt any) {
-	c := d.Cat(cat)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	c := d.cat(cat)
 	c.Statements = append(c.Statements, stmt)
 	c.Duration += duration
 	c.Count++
@@ -92,8 +111,33 @@ func (d *DebugCollector) AddStatement(cat string, duration time.Duration, stmt a
 }
 
 func (d *DebugCollector) CalculateTotalTime() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
 	execTime := time.Since(d.Start)
 	d.TotalTime = d.getDurationAsString(execTime)
+}
+
+// SetMeta записывает значение в Meta под блокировкой.
+func (d *DebugCollector) SetMeta(key string, value any) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.Meta == nil {
+		d.Meta = map[string]any{}
+	}
+
+	d.Meta[key] = value
+}
+
+// MarshalJSON Сериализация под блокировкой: ответ с debug не гоняется с запросами, которые ещё пишут шаги.
+func (d *DebugCollector) MarshalJSON() ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	type plain DebugCollector
+
+	return json.Marshal((*plain)(d))
 }
 
 // getDurationAsString - Duration в виде строки (s/ms/µs/ns)

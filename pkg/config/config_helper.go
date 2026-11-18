@@ -1,16 +1,12 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"reflect"
-	"strings"
 
 	"github.com/spf13/viper"
-
-	structHelper "github.com/exgamer/gosdk-core/pkg/structures"
 )
 
 // LoadEnv читает env файлы по порядку + всегда включает OS ENV.
@@ -57,47 +53,21 @@ func LoadEnv(paths ...string) (string, error) {
 	return loadedFrom, nil
 }
 
-// InitConfig Инициализирует конфиг из переменок окружения.
-// Значение из окружения процесса приводится к типу поля (int*, uint*, float*, bool);
-// неверное значение — ошибка с именем переменной, остальные поля при этом заполняются.
+// InitConfig Инициализирует конфиг: значения из .env (viper), поверх — из окружения процесса.
+// Ключ поля — тег mapstructure, встроенные структуры с ",squash" заполняются рекурсивно; значение из
+// окружения разбирается так же, как из .env (int*, uint*, float*, bool, time.Duration, срезы через запятую).
+// Ошибка разбора .env и неверное значение из окружения возвращаются (с именем переменной),
+// остальные поля при этом заполняются.
 func InitConfig[E any](config *E) error {
-	err := viper.Unmarshal(config)
-
-	if err != nil {
-		fmt.Println(err.Error())
-	}
-
-	envKeys := structHelper.GetFieldsAsMapStructureTags(config)
-	configType := reflect.TypeOf(config).Elem()
-	osEnvMap := make(map[string]any, len(envKeys))
-
 	var errs []error
 
-	for _, key := range envKeys {
-		value, exists := os.LookupEnv(key)
-		if !exists {
-			continue
-		}
-
-		typed, vErr := envValue(configType, key, value)
-		if vErr != nil {
-			errs = append(errs, vErr)
-
-			continue
-		}
-
-		osEnvMap[strings.ToLower(key)] = typed
+	if err := viper.Unmarshal(config); err != nil {
+		errs = append(errs, fmt.Errorf("config: env file: %w", err))
 	}
 
-	jsonData, mErr := json.Marshal(osEnvMap)
-	if mErr != nil {
-		return errors.Join(append(errs, fmt.Errorf("config: marshal env: %w", mErr))...)
+	if v := reflect.ValueOf(config).Elem(); v.Kind() == reflect.Struct {
+		errs = append(errs, applyOSEnv(v)...)
 	}
 
-	uErr := json.Unmarshal(jsonData, config)
-	if len(errs) == 0 {
-		return uErr
-	}
-
-	return errors.Join(append(errs, uErr)...)
+	return errors.Join(errs...)
 }

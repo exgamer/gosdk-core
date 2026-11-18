@@ -77,10 +77,28 @@ func (m CommonModule) Register(app *app.App) error {
 ## Жизненный цикл приложения
 
 1. Создание `App`
-2. Регистрация и инициализация ядер (`RegisterAndInitKernels`)
-3. Запуск ядер (`RunAll`)
+2. Регистрация и инициализация ядер (`RegisterAndInitKernels`) — `Init` по очереди в порядке регистрации:
+   ядро может опираться на то, что положили в контейнер ядра перед ним
+3. Запуск ядер (`RunAll`) — `Start` по очереди в порядке регистрации, первая ошибка останавливает запуск
+   следующих; ядро, чей `Start` блокирует до конца работы (`ConsoleKernel`), регистрируйте последним
 4. Регистрация и инициализация бизнес модулей (`RegisterAndInitModules`)
-6. Ожидание сигнала завершения (`WaitForShutdown`)
+5. Ожидание завершения (`WaitForShutdown`) — по `SIGINT`/`SIGTERM`, `Fail(err)` или отмене контекста
+
+### Остановка
+
+- stop hooks (`AddStopHook`, `Stop` ядер) вызываются в обратном порядке: ядра — в обратном порядке запуска;
+  хук, добавленный до инициализации приложения, тоже вызывается;
+- у hooks общий бюджет 20 с (их `ctx`), у закрытия зависимостей контейнера — свой (4 с) после hooks;
+- паника в hook — ошибка этого hook, остальные выполняются;
+- жёсткий предел всей остановки — 25 с: hook, который не уважает `ctx`, не держит процесс дольше —
+  `WaitForShutdown` возвращает `ErrShutdownDeadline`;
+- если остановку начал сигнал, следующий сигнал завершает процесс сразу (`exit 1`); после `Fail` первый
+  `SIGTERM` (оркестратор) остановку не обрывает, принудительный выход — по второму.
+
+`WaitForShutdown` возвращает ошибку: причину аварийной остановки (ошибку из `Fail`, ошибку инициализации)
+и ошибки остановки (ошибка или паника hook, `ErrShutdownDeadline`); штатная остановка по сигналу — `nil`.
+Фатальная ошибка всегда пишется в лог. Процесс с ошибкой завершайте с ненулевым кодом — иначе
+оркестратор считает аварию штатным выходом.
 
 ---
 
@@ -88,33 +106,33 @@ func (m CommonModule) Register(app *app.App) error {
 
 ```go
 func main() {
-    appInstance, err := app.NewApp()
-    if err != nil {
+    appInstance := app.NewApp()
+
+    if err := appInstance.RegisterAndInitKernels(
+        &http.HttpKernel{},
+    ); err != nil {
         log.Fatal(err)
     }
 
-    err := appInstance.RegisterAndInitKernels(
-        &http.HttpKernel{},
-    )
-    if err != nil {
-        panic(err)
-    }
-    
-    err = appInstance.RegisterAndInitModules(
+    if err := appInstance.RegisterAndInitModules(
         &CommonModule{},
-    )
-    
-    if err != nil {
-        panic(err)
+    ); err != nil {
+        log.Fatal(err)
     }
-    
-    if err := a.All(); err != nil {
-        panic(err)
+
+    if err := appInstance.RunAll(); err != nil {
+        log.Fatal(err)
     }
-    
-    appInstance.WaitForShutdown()
+
+    if err := appInstance.WaitForShutdown(); err != nil {
+        log.Printf("application stopped with error: %v", err)
+        os.Exit(1)
+    }
 }
 ```
+
+Вызов `appInstance.WaitForShutdown()` отдельной инструкцией (без проверки ошибки) по-прежнему компилируется,
+но процесс тогда завершится с кодом 0 и после `Fail`.
 
 ---
 

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -201,12 +200,12 @@ func TestInitConfig_InvalidValueKeepsOtherFields(t *testing.T) {
 	}
 }
 
-func TestInitConfig_FieldsLeftAsBefore(t *testing.T) {
+func TestInitConfig_FieldsByMapstructureKey(t *testing.T) {
 	loadEnvFile(t, "")
 	t.Setenv("GOSDKCFG_QUOTED", "15")
 	t.Setenv("GOSDKCFG_LEVEL", "debug")
-	t.Setenv("GOSDKCFG_NO_JSON", "abc")
-	t.Setenv("GOSDKCFG_SKIPPED", "abc")
+	t.Setenv("GOSDKCFG_NO_JSON", "42")
+	t.Setenv("GOSDKCFG_SKIPPED", "43")
 
 	cfg := &testEnvConfig{}
 	if err := InitConfig(cfg); err != nil {
@@ -219,19 +218,164 @@ func TestInitConfig_FieldsLeftAsBefore(t *testing.T) {
 	if cfg.Level != 7 {
 		t.Errorf("Level = %d, want 7", cfg.Level)
 	}
-	if cfg.NoJSON != 0 || cfg.Skipped != 0 {
-		t.Errorf("got NoJSON=%d Skipped=%d, want 0 0", cfg.NoJSON, cfg.Skipped)
+	if cfg.NoJSON != 42 || cfg.Skipped != 43 {
+		t.Errorf("got NoJSON=%d Skipped=%d, want 42 43", cfg.NoJSON, cfg.Skipped)
 	}
 }
 
-func TestInitConfig_DurationFromOSEnvAsBefore(t *testing.T) {
-	loadEnvFile(t, "")
-	t.Setenv("GOSDKCFG_TIMEOUT", "5s")
+type testInnerConfig struct {
+	Host    string        `mapstructure:"GOSDKCFG_INNER_HOST"`
+	Timeout time.Duration `mapstructure:"GOSDKCFG_INNER_TIMEOUT"`
+}
 
-	err := InitConfig(&testDurationConfig{})
+type testDeepConfig struct {
+	Port int `mapstructure:"GOSDKCFG_DEEP_PORT"`
+}
 
-	if _, ok := err.(*json.UnmarshalTypeError); !ok {
-		t.Fatalf("expected json type error as before, got %v", err)
+type testSquashedConfig struct {
+	testInnerConfig `mapstructure:",squash"`
+	Deep            *testDeepConfig `mapstructure:",squash"`
+	Name            string          `mapstructure:"GOSDKCFG_SQ_NAME"`
+	Hosts           []string        `mapstructure:"GOSDKCFG_SQ_HOSTS"`
+	Ports           []int           `mapstructure:"GOSDKCFG_SQ_PORTS"`
+	Ignored         string          `mapstructure:"-"`
+	NoTag           string
+}
+
+// TestInitConfig_EnvSameAsEnvFile Значение из окружения процесса и то же значение из .env дают одинаковый конфиг.
+func TestInitConfig_EnvSameAsEnvFile(t *testing.T) {
+	vars := map[string]string{
+		"GOSDKCFG_INNER_HOST":    "db",
+		"GOSDKCFG_INNER_TIMEOUT": "5s",
+		"GOSDKCFG_DEEP_PORT":     "5432",
+		"GOSDKCFG_SQ_NAME":       "svc",
+		"GOSDKCFG_SQ_HOSTS":      "a,b",
+		"GOSDKCFG_SQ_PORTS":      "1,2",
+	}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T)
+	}{
+		{name: "env file", setup: func(t *testing.T) {
+			var b strings.Builder
+			for k, v := range vars {
+				b.WriteString(k + "=" + v + "\n")
+			}
+			loadEnvFile(t, b.String())
+		}},
+		{name: "process env", setup: func(t *testing.T) {
+			loadEnvFile(t, "")
+			for k, v := range vars {
+				t.Setenv(k, v)
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup(t)
+			t.Setenv("Ignored", "x")
+			t.Setenv("NoTag", "x")
+
+			cfg := testSquashedConfig{}
+			if err := InitConfig(&cfg); err != nil {
+				t.Fatalf("init config: %v", err)
+			}
+
+			wantInner := testInnerConfig{Host: "db", Timeout: 5 * time.Second}
+			if cfg.testInnerConfig != wantInner {
+				t.Errorf("inner = %+v, want %+v", cfg.testInnerConfig, wantInner)
+			}
+			if cfg.Deep == nil || cfg.Deep.Port != 5432 {
+				t.Errorf("Deep = %+v, want Port 5432", cfg.Deep)
+			}
+			if cfg.Name != "svc" {
+				t.Errorf("Name = %q, want svc", cfg.Name)
+			}
+			if strings.Join(cfg.Hosts, ",") != "a,b" {
+				t.Errorf("Hosts = %v, want [a b]", cfg.Hosts)
+			}
+			if len(cfg.Ports) != 2 || cfg.Ports[0] != 1 || cfg.Ports[1] != 2 {
+				t.Errorf("Ports = %v, want [1 2]", cfg.Ports)
+			}
+			if cfg.Ignored != "" || cfg.NoTag != "" {
+				t.Errorf("Ignored=%q NoTag=%q, want empty", cfg.Ignored, cfg.NoTag)
+			}
+		})
+	}
+}
+
+func TestInitConfig_Duration(t *testing.T) {
+	cases := []struct {
+		name    string
+		val     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "seconds", val: "5s", want: 5 * time.Second},
+		{name: "composite", val: "1m30s", want: 90 * time.Second},
+		{name: "empty", val: "", want: 0},
+		{name: "no unit", val: "5", wantErr: true},
+		{name: "garbage", val: "abc", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loadEnvFile(t, "")
+			t.Setenv("GOSDKCFG_TIMEOUT", tc.val)
+
+			cfg := &testDurationConfig{}
+			err := InitConfig(cfg)
+
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "GOSDKCFG_TIMEOUT") {
+					t.Fatalf("err = %v, want error naming GOSDKCFG_TIMEOUT", err)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("init config: %v", err)
+			}
+			if cfg.Timeout != tc.want {
+				t.Errorf("Timeout = %v, want %v", cfg.Timeout, tc.want)
+			}
+		})
+	}
+}
+
+type testFileErrConfig struct {
+	DB      int           `mapstructure:"GOSDKCFG_DB"`
+	Timeout time.Duration `mapstructure:"GOSDKCFG_TIMEOUT"`
+	Name    string        `mapstructure:"GOSDKCFG_NAME"`
+}
+
+func TestInitConfig_EnvFileErrorReturned(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		key     string
+	}{
+		{name: "int", content: "GOSDKCFG_DB=abc\n", key: "GOSDKCFG_DB"},
+		{name: "duration", content: "GOSDKCFG_TIMEOUT=5\n", key: "GOSDKCFG_TIMEOUT"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			loadEnvFile(t, tc.content)
+			t.Setenv("GOSDKCFG_NAME", "env")
+
+			cfg := &testFileErrConfig{}
+			err := InitConfig(cfg)
+			if err == nil || !strings.Contains(strings.ToUpper(err.Error()), tc.key) {
+				t.Fatalf("err = %v, want error naming %s", err, tc.key)
+			}
+			if cfg.Name != "env" {
+				t.Errorf("Name = %q, want env: other fields are filled", cfg.Name)
+			}
+		})
 	}
 }
 

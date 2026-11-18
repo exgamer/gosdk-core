@@ -13,6 +13,7 @@ type KernelManager struct {
 	mu      sync.Mutex
 	kernels map[string]KernelInterface
 	states  map[string]*kernelState
+	order   []string
 }
 
 type kernelState struct {
@@ -34,6 +35,7 @@ func NewKernelManager() *KernelManager {
 	return &KernelManager{
 		kernels: make(map[string]KernelInterface),
 		states:  make(map[string]*kernelState),
+		order:   make([]string, 0, 8),
 	}
 }
 
@@ -70,8 +72,17 @@ func (km *KernelManager) Register(k KernelInterface) error {
 		initDone:  make(chan struct{}),
 		startDone: make(chan struct{}),
 	}
+	km.order = append(km.order, name)
 
 	return nil
+}
+
+// names Имена kernel'ов в порядке регистрации.
+func (km *KernelManager) names() []string {
+	km.mu.Lock()
+	defer km.mu.Unlock()
+
+	return append([]string(nil), km.order...)
 }
 
 func (km *KernelManager) get(name string) (KernelInterface, *kernelState, error) {
@@ -94,8 +105,10 @@ func (km *KernelManager) get(name string) (KernelInterface, *kernelState, error)
 	return k, st, nil
 }
 
+// InitAll Init kernel'ов последовательно в порядке регистрации: kernel может опираться на то,
+// что зарегистрировали в контейнере kernel'ы перед ним.
 func (km *KernelManager) InitAll(app *App) error {
-	for name, _ := range km.kernels {
+	for _, name := range km.names() {
 		err := km.Init(app, name)
 		if err != nil {
 			return err
@@ -133,25 +146,12 @@ func (km *KernelManager) Init(app *App, name string) error {
 	return nil
 }
 
+// RunAll Start kernel'ов последовательно в порядке регистрации; первая ошибка останавливает запуск
+// следующих. Stop уже запущенных kernel'ов — через stop hook в обратном порядке (WaitForShutdown).
+// Start, который блокирует до конца работы (ConsoleKernel), регистрируйте последним.
 func (km *KernelManager) RunAll(app *App) error {
-	var wg sync.WaitGroup
-	errCh := make(chan error, len(km.kernels))
-
-	for name := range km.kernels {
-		wg.Add(1)
-		go func(kernelName string) {
-			defer wg.Done()
-			if err := km.Run(app, kernelName); err != nil {
-				errCh <- err
-			}
-		}(name)
-	}
-
-	wg.Wait()
-	close(errCh)
-
-	for err := range errCh {
-		if err != nil {
+	for _, name := range km.names() {
+		if err := km.Run(app, name); err != nil {
 			return err
 		}
 	}

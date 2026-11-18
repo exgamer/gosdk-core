@@ -76,6 +76,9 @@ go get github.com/exgamer/gosdk-core
 
 - 🚨 **Error Reporter**
   - [Как репортить некритичные ошибки в Sentry/etc](pkg/errorreporter/README.md)
+
+- 🔗 **CorrelationID**
+  - [Сквозной id корреляции в контексте](pkg/context/README.md)
 ---
 - 📘 **AppException**
   - [Как юзать исключения](pkg/exception/README.MD)
